@@ -361,6 +361,76 @@ def walk_forward(X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
     return pd.DataFrame(res)
 
 
+def har_features(nk: pd.DataFrame, prices: dict, mret: dict, X: pd.DataFrame) -> pd.DataFrame:
+    """値幅予想用（HAR型）: 直近1・5・22日の値幅や変動の大きさ、VIX、前夜の海外市場の動きの大きさ"""
+    idx = nk.index
+    hl = np.log(nk["High"] / nk["Low"])
+    lr = np.log(nk["Close"]).diff()
+    H = pd.DataFrame(index=idx)
+    H["har_hl1"] = np.log(hl)
+    H["har_hl5"] = np.log(hl.rolling(5).mean())
+    H["har_hl22"] = np.log(hl.rolling(22).mean())
+    H["har_ar5"] = np.log(lr.abs().rolling(5).mean() + 1e-4)
+    H["har_ar22"] = np.log(lr.abs().rolling(22).mean() + 1e-4)
+    if "^VIX" in prices:
+        H["har_vix"] = np.log(align(prices["^VIX"]["Close"], idx))
+    for t in ("^GSPC", "NKD=F", "^SOX"):
+        if t in mret:
+            H[f"har_abs_{_safe(t).lower()}"] = np.log(mret[t].abs() + 1e-4)
+    if "nk_fut_basis" in X:
+        H["har_basis_abs"] = np.log(X["nk_fut_basis"].abs() + 1e-4)
+    return H.replace([np.inf, -np.inf], np.nan)
+
+
+def range_forecast(X: pd.DataFrame, nk: pd.DataFrame, x_last: pd.DataFrame) -> dict:
+    """重回帰分析（最小二乗法）で値幅を予想する
+    - 変化率: 判定日の引値 → 翌営業日の引値 の対数変化率
+    - 変動の大きさ: |変化率| の対数（ボラティリティの予想）。予想レンジの幅に使う
+    - 日中値幅: 翌営業日の 高値/安値 の対数
+    予想レンジの係数は、直近3年の学習データで「実際の外れ幅 / 予想した大きさ」の分位から決める。
+    ウォークフォワード検証で、レンジに実際に収まった割合も計算する。
+    """
+    from sklearn.linear_model import LinearRegression
+    c = nk["Close"]
+    r = np.log(c.shift(-HORIZON) / c.shift(-(HORIZON - 1)))
+    hl = np.log(nk["High"] / nk["Low"]).shift(-HORIZON)
+    d = X.join(r.rename("r")).join(hl.rename("hl")).replace([np.inf, -np.inf], np.nan).dropna()
+    d = d[d["hl"] > 0]
+    Xs = d[X.columns]
+    ols = lambda: make_pipeline(StandardScaler(), LinearRegression())
+
+    def fit_all(rows):
+        mA = ols().fit(Xs.loc[rows], d.loc[rows, "r"])
+        mB = ols().fit(Xs.loc[rows], np.log(d.loc[rows, "r"].abs() + 1e-4))
+        mC = ols().fit(Xs.loc[rows], np.log(d.loc[rows, "hl"]))
+        ratio = ((d.loc[rows, "r"] - mA.predict(Xs.loc[rows])).abs()
+                 / np.exp(mB.predict(Xs.loc[rows]))).iloc[-750:]
+        k68, k90 = np.quantile(ratio, 0.68), np.quantile(ratio, 0.90)
+        return mA, mB, mC, k68, k90
+
+    # 検証（分類モデルと同じ 250営業日×5回）
+    cov68, cov90, hl_err = [], [], []
+    for tr, te in TimeSeriesSplit(n_splits=5, test_size=250, gap=HORIZON).split(Xs):
+        mA, mB, mC, k68, k90 = fit_all(Xs.index[tr])
+        xt = Xs.iloc[te]
+        mu, s = mA.predict(xt), np.exp(mB.predict(xt))
+        yt = d["r"].iloc[te].values
+        cov68.append(np.mean(np.abs(yt - mu) <= k68 * s))
+        cov90.append(np.mean(np.abs(yt - mu) <= k90 * s))
+        ht = d["hl"].iloc[te].values
+        hl_err.append(np.mean(np.abs(np.exp(mC.predict(xt)) - ht) / ht))
+
+    mA, mB, mC, k68, k90 = fit_all(Xs.index)
+    xl = x_last[X.columns]
+    mu, s = float(mA.predict(xl)[0]), float(np.exp(mB.predict(xl)[0]))
+    return {"mu": mu, "lo68": mu - k68 * s, "hi68": mu + k68 * s,
+            "lo90": mu - k90 * s, "hi90": mu + k90 * s,
+            "hl": float(np.exp(mC.predict(xl)[0])),
+            "hl_avg20": float(np.log(nk["High"] / nk["Low"]).iloc[-20:].mean()),
+            "cov68": float(np.mean(cov68)), "cov90": float(np.mean(cov90)),
+            "hl_err": float(np.mean(hl_err))}
+
+
 def explain_logit(pipe, x_last: pd.DataFrame, top=5) -> list[tuple[str, float]]:
     scaler, lr = pipe.steps[0][1], pipe.steps[-1][1]
     contrib = lr.coef_[0] * scaler.transform(x_last)[0]
@@ -369,14 +439,15 @@ def explain_logit(pipe, x_last: pd.DataFrame, top=5) -> list[tuple[str, float]]:
 
 
 # ---------------------------------------------------------------- 予測ログ
-def update_log(pred_row: dict, nk_close: pd.Series) -> pd.DataFrame:
+def update_log(pred_row: dict, nk_df: pd.DataFrame) -> pd.DataFrame:
+    nk_close = nk_df["Close"]
     path = OUT_DIR / "predictions.csv"
     log = pd.read_csv(path) if path.exists() else pd.DataFrame()
     log = pd.concat([log, pd.DataFrame([pred_row])], ignore_index=True)
     log = log.drop_duplicates(subset="base_date", keep="last")
     # 結果が確定した過去予測の答え合わせ
     dates = list(nk_close.index.strftime("%Y-%m-%d"))
-    actual, hit = [], []
+    actual, hit, aret, ahl, in68 = [], [], [], [], []
     for _, r in log.iterrows():
         if r["base_date"] in dates and dates.index(r["base_date"]) + HORIZON < len(dates):
             i = dates.index(r["base_date"])
@@ -384,10 +455,19 @@ def update_log(pred_row: dict, nk_close: pd.Series) -> pd.DataFrame:
             a = int(nk_close.iloc[i + HORIZON] > nk_close.iloc[i + HORIZON - 1])
             actual.append(a)
             hit.append(int(a == int(r["pred_up"])))
+            ret = np.log(nk_close.iloc[i + HORIZON] / nk_close.iloc[i + HORIZON - 1]) * 100
+            aret.append(round(ret, 3))
+            ahl.append(round(np.log(nk_df["High"].iloc[i + HORIZON] / nk_df["Low"].iloc[i + HORIZON]) * 100, 3))
+            lo, hi = r.get("lo68_pct", np.nan), r.get("hi68_pct", np.nan)
+            in68.append(int(lo <= ret <= hi) if pd.notna(lo) and pd.notna(hi) else np.nan)
         else:
             actual.append(np.nan)
             hit.append(np.nan)
+            aret.append(np.nan)
+            ahl.append(np.nan)
+            in68.append(np.nan)
     log["actual_up"], log["hit"] = actual, hit
+    log["actual_ret_pct"], log["actual_hl_pct"], log["in68"] = aret, ahl, in68
     log.to_csv(path, index=False)
     return log
 
@@ -553,6 +633,13 @@ def main() -> None:
     prob_up = float(mdl.predict_proba(x_last)[0, 1])
     joblib.dump({"model": mdl, "features": list(X.columns), "markets": sel}, OUT_DIR / "model.joblib")
 
+    # 4b) 重回帰分析で値幅を予想（全特徴量 ＋ HAR型の値幅特徴量）
+    H = har_features(nk, prices, mret, X_all)
+    XR = X_all.join(H)
+    xr_last = XR.ffill().iloc[[-1]]
+    XR_train = XR.loc[X.index].dropna()
+    rf = range_forecast(XR_train, nk, xr_last)
+
     base_date = idx[-1].strftime("%Y-%m-%d")
     judge_day = next_business_day(idx[-1])          # 判定日（この朝に予想する）
     target_day = next_business_day(judge_day)       # 予想対象日（この日の引値を予想）
@@ -560,7 +647,10 @@ def main() -> None:
                       "judge_date": judge_day.strftime("%Y-%m-%d"),
                       "target_date": target_day.strftime("%Y-%m-%d"),
                       "base_close": round(float(nk["Close"].iloc[-1]), 2), "prob_up": round(prob_up, 4),
-                      "pred_up": int(prob_up > 0.5), "model": best}, nk["Close"])
+                      "pred_up": int(prob_up > 0.5), "model": best,
+                      "exp_ret_pct": round(rf["mu"] * 100, 3),
+                      "lo68_pct": round(rf["lo68"] * 100, 3), "hi68_pct": round(rf["hi68"] * 100, 3),
+                      "exp_hl_pct": round(rf["hl"] * 100, 3)}, nk)
 
     # 5) レポート
     lr_pipe = models()["ロジスティック回帰"].fit(X, y)
@@ -570,6 +660,7 @@ def main() -> None:
     conf = abs(prob_up - 0.5) * 2
 
     base_close = float(nk["Close"].iloc[-1])
+    yen = lambda x: f"{base_close * x:+,.0f}"
     notes = event_notes(target_day)
     subject = (f"[日経予測]{'【値動き注意】' if notes else ''} {jp_date(target_day)}の引値は"
                f"{jp_date(judge_day)}の引値より{direction}  (上昇確率 {prob_up:.0%})")
@@ -587,6 +678,20 @@ def main() -> None:
         f"予測: {direction}  （{jp_date(target_day)}の引値が{jp_date(judge_day)}の引値を上回る確率 {prob_up:.1%}"
         f" / 確信度 {conf:.0%}）",
         f"使用モデル: {best}",
+        "",
+        f"■ 値幅の予想（重回帰分析）  ※円は前日引値 {base_close:,.0f} 円で換算した概算",
+        f"  予想変化率      : {rf['mu']:+.2%}（約 {yen(rf['mu'])} 円）"
+        f"  ← {jp_date(target_day)}の引値 − {jp_date(judge_day)}の引値",
+        f"  想定レンジ(約2/3): {yen(rf['lo68'])} 円 〜 {yen(rf['hi68'])} 円"
+        f"（{rf['lo68']:+.2%} 〜 {rf['hi68']:+.2%}）",
+        f"  想定レンジ(約9割): {yen(rf['lo90'])} 円 〜 {yen(rf['hi90'])} 円"
+        f"（{rf['lo90']:+.2%} 〜 {rf['hi90']:+.2%}）",
+        f"  {jp_date(target_day)}の日中値幅（高値−安値）: 約 {base_close * rf['hl']:,.0f} 円（{rf['hl']:.2%}）"
+        f"  ※直近20日の平均は {base_close * rf['hl_avg20']:,.0f} 円",
+        *([f"  ※重回帰の予想変化率と、上の上昇確率の向きが一致していません。どちらも五分五分に近い予想です。"]
+          if (rf["mu"] > 0) != (prob_up > 0.5) else []),
+        f"  （検証: 2/3レンジに実際に収まった割合 {rf['cov68']:.0%}、9割レンジは {rf['cov90']:.0%}。"
+        f"日中値幅の平均誤差 {rf['hl_err']:.0%}）",
         "",
         *caution,
         "■ 予測を押し上げ(+)/押し下げ(-)している主な要因（ロジスティック回帰）",
@@ -612,7 +717,8 @@ def main() -> None:
     (OUT_DIR / "latest.json").write_text(json.dumps(
         {"base_date": base_date, "judge_date": judge_day.strftime("%Y-%m-%d"),
          "target_date": target_day.strftime("%Y-%m-%d"), "prob_up": prob_up, "direction": direction,
-         "model": best, "markets": sel, "subject": subject}, ensure_ascii=False, indent=2), encoding="utf-8")
+         "model": best, "markets": sel, "subject": subject,
+         "range_forecast": rf}, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if not args.no_mail and not args.demo:
         send_mail(subject, report)
