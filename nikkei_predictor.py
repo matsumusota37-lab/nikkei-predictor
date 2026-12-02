@@ -99,6 +99,14 @@ def _download(ticker: str, start: str) -> pd.DataFrame:
     df = pd.DataFrame({"Open": q["open"], "High": q["high"], "Low": q["low"],
                        "Close": q["close"], "Volume": q["volume"]}, index=idx, dtype=float)
     df = df[~df.index.duplicated(keep="last")]
+    # 株価指数の取引時間中に実行した場合、その日の足は途中経過（終値が未確定）なので捨てる
+    # （先物・為替はほぼ24時間取引のため対象外。朝の実行時点の最新値を使う）
+    _reg = (res["meta"].get("currentTradingPeriod") or {}).get("regular", {})
+    if not ticker.endswith(("=F", "=X")) and _reg.get("start") and _reg.get("end") and _reg["start"] <= time.time() < _reg["end"]:
+        _live = pd.Timestamp(_reg["start"] + off, unit="s").normalize()
+        if _live in df.index:
+            df = df.drop(index=_live)
+            print(f"[info] {ticker} {_live.date()} は取引中のため除外")
     # Yahoo は直近営業日の日足の終値が空(null)のまま返すことがある。
     # その日の取引が終わっていれば meta の regularMarketPrice（確定終値）で補う。
     meta = res["meta"]

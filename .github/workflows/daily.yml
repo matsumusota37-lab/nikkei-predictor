@@ -1,8 +1,8 @@
 name: nikkei-daily-prediction
 
 on:
-  schedule:
-    - cron: "30 21 * * 0-4"   # UTC 日〜木 21:30 = 日本時間 月〜金 6:30
+  # 定時実行（schedule）は GitHub 側で数時間遅れることがあるため使わない。
+  # 毎朝 7:15 に Claude の定期タスクがこのワークフローを起動し、完了後にメールを送る。
   workflow_dispatch:           # 手動実行ボタン
 
 permissions:
